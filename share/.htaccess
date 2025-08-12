@@ -1,0 +1,8 @@
+# Keine PHP-/CGI-Ausführung im Dateiordner
+RemoveHandler .php .php3 .php4 .php5 .php7 .phtml
+RemoveType .php .php3 .php4 .php5 .php7 .phtml
+Options -ExecCGI
+php_flag engine off
+<FilesMatch ".*">
+  ForceType application/octet-stream
+</FilesMatch>

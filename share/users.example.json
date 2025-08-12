@@ -1,0 +1,8 @@
+[
+  {
+    "username": "admin",
+    "password_hash": "<BCRYPT_HASH>",
+    "role": "admin",
+    "scope": "all"
+  }
+]

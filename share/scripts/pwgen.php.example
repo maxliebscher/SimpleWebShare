@@ -1,0 +1,36 @@
+<?php
+declare(strict_types=1);
+/**
+ * Kopiere diese Datei nach /share/scripts/pwgen.php,
+ * rufe sie EINMAL im Browser auf und lösche sie direkt danach.
+ * Legt/aktualisiert den admin-User in /share/users.json.
+ */
+const USERS_FILE = __DIR__.'/../users.json';
+
+function randPassword(int $len=16): string {
+  $c='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%';
+  $o=''; for($i=0;$i<$len;$i++) $o.=$c[random_int(0,strlen($c)-1)];
+  return $o;
+}
+
+$users = is_file(USERS_FILE) ? json_decode((string)file_get_contents(USERS_FILE), true) : [];
+if (!is_array($users)) $users = [];
+
+$pass = randPassword();
+$hash = password_hash($pass, PASSWORD_BCRYPT);
+
+$found = false;
+foreach($users as &$u){
+  if(($u['username']??'')==='admin'){
+    $u['password_hash']=$hash; $u['role']='admin'; $u['scope']='all';
+    $found = true; break;
+  }
+}
+if(!$found){
+  $users[]=['username'=>'admin','password_hash'=>$hash,'role'=>'admin','scope'=>'all'];
+}
+
+file_put_contents(USERS_FILE, json_encode($users, JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES));
+
+header('Content-Type: text/plain; charset=utf-8');
+echo "admin erstellt/aktualisiert\nusername: admin\npassword: $pass\n\nWICHTIG: /share/scripts/pwgen.php JETZT LÖSCHEN!\n";

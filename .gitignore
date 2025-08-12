@@ -1,0 +1,10 @@
+# Laufzeitdaten & sensible Dateien
+share/users.json
+share/files/
+share/.chunks/
+share/logs/
+share/pwgen.php
+# OS/Editor
+.DS_Store
+Thumbs.db
+*.swp

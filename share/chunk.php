@@ -11,6 +11,8 @@ declare(strict_types=1);
  *   finish: fileId, csrf
  */
 
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? null) == 443);
+session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => $isHttps]);
 session_start();
 header('Content-Type: application/json');
 
@@ -18,6 +20,10 @@ function out(array $a){ echo json_encode($a, JSON_UNESCAPED_SLASHES); exit; }
 function bad(int $code,string $msg){ http_response_code($code); out(['ok'=>false,'error'=>$msg]); }
 function isSafeName(string $s): bool { return $s!=='' && !preg_match('#(^/|\\\|\\.\\.|//)#',$s); }
 function sanitizeFilename(string $name): string { $name=preg_replace('/[^\w\-\.\s\(\)\[\]]+/u','_',$name); return trim(preg_replace('/\s+/',' ',$name)); }
+function isForbiddenFilename(string $name): bool {
+  $bn = basename($name);
+  return $bn === '' || substr($bn, 0, 1) === '.' || (bool)preg_match('/\.(php\d*|phtml|phar|shtml|cgi|pl|py|jsp|asp|aspx|htaccess|user\.ini)$/i', $bn);
+}
 
 /* ===== Pfade wie in index.php ===== */
 define('DATA_DIR', __DIR__ . '/files');
@@ -27,6 +33,7 @@ define('CHUNK_DIR', __DIR__ . '/.chunks');
 /* ===== Auth + CSRF ===== */
 $me = $_SESSION['me'] ?? null;
 if (!$me) bad(403,'Nicht eingeloggt.');
+if (($me['role'] ?? 'user') !== 'admin') bad(403, 'Nur Admins dürfen hochladen.');
 
 $csrfSess = $_SESSION['csrf'] ?? '';
 $csrfPost = (string)($_POST['csrf'] ?? '');
@@ -49,6 +56,7 @@ if ($stage==='') bad(400,'stage fehlt.');
 
 /* Sicherstellen, dass .chunks existiert */
 if(!is_dir(CHUNK_DIR)) @mkdir(CHUNK_DIR,0755,true);
+if(is_dir(CHUNK_DIR) && !is_file(CHUNK_DIR.'/.htaccess')) @file_put_contents(CHUNK_DIR.'/.htaccess', "Require all denied\n");
 
 /* ---- INIT: Session für Datei anlegen (oder fortsetzen) ---- */
 if ($stage==='init') {
@@ -82,7 +90,7 @@ if ($stage==='init') {
 
   // Datei-Ident für Resume generieren
   $safeName = sanitizeFilename($fileNameIn);
-  if (!isSafeName($safeName)) bad(400,'Dateiname ungültig.');
+  if (!isSafeName($safeName) || isForbiddenFilename($safeName)) bad(400,'Dateiname ungültig oder Dateityp nicht erlaubt.');
 
   $finger = hash('sha256', $safeName.'|'.$fileSize.'|'.$lastModified.'|'.$scope);
   $fileId = substr($finger,0,16); // kurz & eindeutig genug
@@ -132,7 +140,7 @@ if ($stage==='init') {
 if ($stage==='upload') {
   $fileId = (string)($_POST['fileId'] ?? '');
   $offset = (int)($_POST['offset'] ?? 0);
-  if ($fileId==='') bad(400,'fileId fehlt.');
+  if (!preg_match('/^[a-f0-9]{16}$/', $fileId)) bad(400, 'fileId ungültig.');
 
   $metaPath = CHUNK_DIR.'/'.$fileId.'.meta.json';
   $partPath = CHUNK_DIR.'/'.$fileId.'.part';
@@ -185,7 +193,7 @@ if ($stage==='upload') {
 /* ---- STATUS: aktuellen Stand melden ---- */
 if ($stage==='status') {
   $fileId = (string)($_POST['fileId'] ?? '');
-  if ($fileId==='') bad(400,'fileId fehlt.');
+  if (!preg_match('/^[a-f0-9]{16}$/', $fileId)) bad(400, 'fileId ungültig.');
   $metaPath = CHUNK_DIR.'/'.$fileId.'.meta.json';
   $partPath = CHUNK_DIR.'/'.$fileId.'.part';
   if (!is_file($metaPath)) bad(404,'Upload-Session nicht gefunden.');
@@ -198,7 +206,7 @@ if ($stage==='status') {
 /* ---- FINISH: finalisieren und verschieben ---- */
 if ($stage==='finish') {
   $fileId = (string)($_POST['fileId'] ?? '');
-  if ($fileId==='') bad(400,'fileId fehlt.');
+  if (!preg_match('/^[a-f0-9]{16}$/', $fileId)) bad(400, 'fileId ungültig.');
   $metaPath = CHUNK_DIR.'/'.$fileId.'.meta.json';
   $partPath = CHUNK_DIR.'/'.$fileId.'.part';
   if (!is_file($metaPath)) bad(404,'Upload-Session nicht gefunden.');
@@ -210,17 +218,25 @@ if ($stage==='finish') {
   $fileSize = (int)($m['fileSize'] ?? 0);
 
   if ($scope==='' || strtolower($scope)==='all') bad(403,'Upload in „all“ ist deaktiviert.');
+  if (!isSafeName($scope)) bad(400, 'Scope ungültig.');
   if ($fileName==='' || !isSafeName($fileName)) bad(400,'Dateiname ungültig.');
   if (!is_file($partPath)) bad(404,'Part-Datei fehlt.');
   $actual = (int)filesize($partPath);
   if ($fileSize>0 && $actual !== $fileSize) bad(409,'Unvollständig: '.$actual.' / '.$fileSize.' Bytes.');
 
   // Zielpfad
+  if (!is_dir(DATA_DIR)) @mkdir(DATA_DIR,0755,true);
+  if (is_dir(DATA_DIR) && !is_file(DATA_DIR.'/.htaccess')) @file_put_contents(DATA_DIR.'/.htaccess', "Require all denied\n");
   $destDir = DATA_DIR.'/'.$scope;
   if (!is_dir($destDir) && !@mkdir($destDir,0755,true)) bad(500,'Zielordner nicht anlegbar.');
+  $dataReal = realpath(DATA_DIR);
+  $destReal = realpath($destDir);
+  if ($dataReal === false || $destReal === false || strpos($destReal, rtrim($dataReal, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR) !== 0) {
+    bad(400, 'Zielordner ungültig.');
+  }
 
-  // Dotfiles verbieten
-  if (substr(basename($fileName),0,1)==='.') bad(403,'Versteckte Dateien sind nicht erlaubt.');
+  // Dotfiles und ausführbare Dateien verbieten
+  if (isForbiddenFilename($fileName)) bad(403,'Dateiname oder Dateityp nicht erlaubt.');
 
   // Kollisionen vermeiden
   $target = $destDir.'/'.$fileName;

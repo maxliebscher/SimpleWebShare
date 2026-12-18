@@ -1,5 +1,7 @@
 <?php
 declare(strict_types=1);
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? null) == 443);
+session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => $isHttps]);
 session_start();
 
 /* ===== KONFIG ===== */
@@ -26,6 +28,10 @@ function share_base_url(): string { return rtrim(schemeHost(),'/').'/share/'; }
 function humanSize(int $bytes): string { $u=['B','KB','MB','GB','TB']; $i=0; while($bytes>=1024&&$i<count($u)-1){$bytes/=1024;$i++;} return sprintf(($i?'%.1f %s':'%d %s'),$bytes,$u[$i]); }
 function isSafeRelPath(string $name): bool { return !preg_match('#(^/|\\\|\\.\\.|//)#',$name); }
 function sanitizeFilename(string $name): string { $name=preg_replace('/[^\w\-\.\s\(\)\[\]]+/u','_',$name); return trim(preg_replace('/\s+/',' ',$name)); }
+function isForbiddenFilename(string $name): bool {
+  $bn = basename($name);
+  return $bn === '' || substr($bn, 0, 1) === '.' || (bool)preg_match('/\.(php\d*|phtml|phar|shtml|cgi|pl|py|jsp|asp|aspx|htaccess|user\.ini)$/i', $bn);
+}
 function loadUsers(): array { if(!is_file(USERS_FILE)) return []; $a=json_decode((string)file_get_contents(USERS_FILE),true); return is_array($a)?$a:[]; }
 function saveUsers(array $users): bool { return (bool)file_put_contents(USERS_FILE, json_encode($users, JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES)); }
 function findUser(array $users,string $u):?array{ foreach($users as $x) if(($x['username']??'')===$u) return $x; return null; }
@@ -44,12 +50,17 @@ function listScopesOnDisk(): array {
   sort($scopes,SORT_NATURAL|SORT_FLAG_CASE); return array_values(array_unique($scopes));
 }
 function iniBytes(string $v): int { $v=trim($v); $l=strtolower($v[strlen($v)-1]??''); $n=(int)$v; return $l==='g'?$n*1024*1024*1024:($l==='m'?$n*1024*1024:($l==='k'?$n*1024:(int)$v)); }
-function ensureDir(string $p): void { if(!is_dir($p)) @mkdir($p,0755,true); }
+function ensureDir(string $p): void {
+  if(!is_dir($p)) @mkdir($p,0755,true);
+  if(is_dir($p) && ($p === LOG_DIR || $p === DATA_DIR) && !is_file($p.'/.htaccess')) {
+    @file_put_contents($p.'/.htaccess', "Require all denied\n");
+  }
+}
 function randPassword(int $len=12): string { $c='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%'; $out=''; for($i=0;$i<$len;$i++) $out.=$c[random_int(0,strlen($c)-1)]; return $out; }
 
 /* sichere Ordner-Löschung */
 function rrmdir(string $dir): bool {
-  $base=realpath(DATA_DIR); $path=realpath($dir); if($base===false||$path===false) return false; if(strpos($path,$base)!==0) return false; if(!is_dir($path)) return false;
+  $base=realpath(DATA_DIR); $path=realpath($dir); if($base===false||$path===false) return false; $basePrefix=rtrim($base,DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR; if(strpos($path,$basePrefix)!==0) return false; if(!is_dir($path)) return false;
   $ri=new RecursiveIteratorIterator(new RecursiveDirectoryIterator($path,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST);
   foreach($ri as $f){ $p=$f->getRealPath(); if($f->isDir()) @rmdir($p); else @unlink($p); }
   return @rmdir($path);
@@ -68,6 +79,7 @@ if(($_POST['action']??'')==='login'){
   $u=(string)($_POST['user']??''); $p=(string)$_POST['pass']??'';
   $f=findUser($users,$u);
   if($f && !userExpired($f['expires']??null) && password_verify($p,$f['password_hash'])){
+    session_regenerate_id(true);
     $_SESSION['me']=['username'=>$f['username'],'role'=>$f['role']??'user','scope'=>$f['scope']??'all'];
     header('Location: '.$_SERVER['PHP_SELF']); exit;
   }
@@ -81,8 +93,8 @@ if($me && isset($_GET['d'])){
   $req=(string)$_GET['d']; if(!isSafeRelPath($req)){ http_response_code(400); echo 'Ungültiger Pfad.'; exit; }
   $full=realpath(DATA_DIR.DIRECTORY_SEPARATOR.$req); if($full===false||!is_file($full)){ http_response_code(404); echo 'Datei nicht gefunden.'; exit; }
   if(basename($full)[0]==='.') { http_response_code(404); exit; }
-  $base=realpath(DATA_DIR); if(strpos($full,$base)!==0){ http_response_code(403); echo 'Verboten.'; exit; }
-  $scope=$me['scope']??'all'; if($scope!=='all'){ $sp=realpath(DATA_DIR.DIRECTORY_SEPARATOR.$scope); if($sp===false||strpos($full,$sp)!==0){ http_response_code(403); echo 'Kein Zugriff.'; exit; } }
+  $base=realpath(DATA_DIR); if($base===false||strpos($full,rtrim($base,DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR)!==0){ http_response_code(403); echo 'Verboten.'; exit; }
+  $scope=$me['scope']??'all'; if($scope!=='all'){ $sp=realpath(DATA_DIR.DIRECTORY_SEPARATOR.$scope); if($sp===false||strpos($full,rtrim($sp,DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR)!==0){ http_response_code(403); echo 'Kein Zugriff.'; exit; } }
   $size=filesize($full);
 
   header('X-Content-Type-Options: nosniff');
@@ -112,7 +124,11 @@ if($me && isset($_GET['d'])){
 /* ZIP-DOWNLOAD + LOG */
 if($me && isset($_GET['zip'])){
   $req=(string)$_GET['zip']; $allowed=$me['scope']??'all'; $scope=$allowed==='all'?$req:$allowed; if($scope==='') $scope=$allowed;
-  $root=$scope==='all'?DATA_DIR:DATA_DIR.DIRECTORY_SEPARATOR.$scope; if(!is_dir($root)){ http_response_code(404); echo 'Ordner nicht gefunden.'; exit; }
+  if($scope!=='all' && !isSafeRelPath($scope)){ http_response_code(400); echo 'Ungültiger Pfad.'; exit; }
+  $root=$scope==='all'?DATA_DIR:DATA_DIR.DIRECTORY_SEPARATOR.$scope;
+  $rootReal=realpath($root); $baseReal=realpath(DATA_DIR);
+  if($rootReal===false || $baseReal===false || !is_dir($rootReal) || ($rootReal!==$baseReal && strpos($rootReal,rtrim($baseReal,DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR)!==0)){ http_response_code(404); echo 'Ordner nicht gefunden.'; exit; }
+  $root=$rootReal;
   $tmp=sys_get_temp_dir().DIRECTORY_SEPARATOR.'dl_'.bin2hex(random_bytes(6)).'.zip'; $za=new ZipArchive();
   if($za->open($tmp,ZipArchive::CREATE)!==true){ http_response_code(500); echo 'ZIP konnte nicht erstellt werden.'; exit; }
   $tot=0; $baseLen=strlen($root)+1; $it=new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root,FilesystemIterator::SKIP_DOTS));
@@ -207,7 +223,7 @@ if ($isAdmin && ($_POST['action']??'')==='delete_file' && csrf_ok((string)($_POS
   } else {
     $full = realpath(DATA_DIR . DIRECTORY_SEPARATOR . $rel);
     $base = realpath(DATA_DIR);
-    if ($full===false || strpos($full, $base)!==0 || !is_file($full)) {
+    if ($full===false || $base===false || strpos($full, rtrim($base, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR)!==0 || !is_file($full)) {
       $adminMsg = 'Datei nicht gefunden.';
     } else {
       if (@unlink($full)) $adminMsg = 'Datei gelöscht: ' . basename($rel);
@@ -236,6 +252,7 @@ if($isAdmin && (($_POST['action']??'')==='upload_files' || (($_GET['ajax']??'')=
   elseif (strtolower((string)$target)==='all') { $uploadMsg = 'Upload in „all“ ist deaktiviert.'; }
 
   if($uploadMsg===null){
+    ensureDir(DATA_DIR);
     $dest=DATA_DIR.DIRECTORY_SEPARATOR.$target;
     if(!is_dir($dest) && !@mkdir($dest,0755,true)) $uploadMsg='Zielordner konnte nicht erstellt werden.';
     else{
@@ -246,7 +263,7 @@ if($isAdmin && (($_POST['action']??'')==='upload_files' || (($_GET['ajax']??'')=
         $orig=sanitizeFilename((string)$name);
         if($err!==UPLOAD_ERR_OK){ $errs[]="$orig: Upload-Fehler ($err)"; continue; }
         if($phpLimit>0 && $size>$phpLimit){ $errs[]="$orig: größer als PHP-Limit (".humanSize($phpLimit).")"; continue; }
-        if(!isSafeRelPath($orig)){ $errs[]="$orig: ungültiger Dateiname"; continue; }
+        if(!isSafeRelPath($orig) || isForbiddenFilename($orig)){ $errs[]="$orig: ungültiger Dateiname oder Dateityp nicht erlaubt"; continue; }
         $targetPath=$dest.DIRECTORY_SEPARATOR.$orig; $p=strrpos($orig,'.'); $nameOnly=$p!==false?substr($orig,0,$p):$orig; $ext=$p!==false?substr($orig,$p):''; $n=1;
         while(file_exists($targetPath)){ $targetPath=$dest.DIRECTORY_SEPARATOR.$nameOnly." ($n)".$ext; $n++; }
         if(!move_uploaded_file($tmp,$targetPath)){ $errs[]="$orig: konnte nicht verschoben werden"; continue; }
@@ -543,7 +560,7 @@ details.accord + details.accord{margin-top:18px;padding-top:18px;border-top:1px 
               <td><a href="?d=<?=rawurlencode($f['name'])?>">Download</a></td>
               <?php if($isAdmin): ?>
               <td>
-                <form method="post" onsubmit="return confirm('„<?=h(basename($f['name']))?>“ wirklich löschen?');" style="display:inline">
+                <form method="post" onsubmit="return confirm('„' + this.elements.file.value.split('/').pop() + '“ wirklich löschen?');" style="display:inline">
                   <input type="hidden" name="action" value="delete_file">
                   <input type="hidden" name="csrf" value="<?=h($_SESSION['csrf'])?>">
                   <input type="hidden" name="file" value="<?=h($f['name'])?>">
@@ -580,11 +597,12 @@ const dsel=document.getElementById('delUserSelect'), hint=document.getElementByI
 /* Share kopieren & generieren */
 function copyShare(){const ta=document.getElementById('shareArea'); if(!ta)return; ta.select(); ta.setSelectionRange(0,99999); try{document.execCommand('copy');}catch(e){}}
 function buildShare(){const sel=document.getElementById('shareUserSel'); if(!sel)return; const opt=sel.options[sel.selectedIndex],user=opt.value,scope=opt.getAttribute('data-scope')||'all',exp=opt.getAttribute('data-exp')||''; const scopeText=(scope==='all')?'alle freigegebenen Dateien':('Ordner: /files/'+scope);
-let pw=''; <?php if(isset($_SESSION['last_share']['password'])): ?> const lastU="<?=h($_SESSION['last_share']['username']??'')?>", lastP="<?=h($_SESSION['last_share']['password']??'')?>"; if(user===lastU) pw=lastP; <?php endif; ?>
+let pw=''; <?php if(isset($_SESSION['last_share']['password'])): ?> const lastU=<?=json_encode($_SESSION['last_share']['username']??'', JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_HEX_AMP)?>, lastP=<?=json_encode($_SESSION['last_share']['password']??'', JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_HEX_AMP)?>; if(user===lastU) pw=lastP; <?php endif; ?>
 const expText=exp?("\nGültig bis: "+exp):''; const body="Hallo,\n\nhier ist dein Zugang zum Downloadbereich:\n\nLink: <?=h(share_base_url())?>\nBenutzername: "+user+"\nPasswort: "+(pw?pw:"(Passwort separat senden)")+"\nSichtbar: "+scopeText+expText+"\n\nBeste Grüße\nMax Liebscher";
 const ta=document.getElementById('shareAreaGen'), btn=document.getElementById('shareCopyGen'); ta.value=body; ta.style.display='block'; btn.style.display='inline-block';}
 function copyShareGen(){const ta=document.getElementById('shareAreaGen'); ta.select(); ta.setSelectionRange(0,99999); try{document.execCommand('copy');}catch(e){}}
 
+<?php if ($isAdmin): ?>
 /* Systemcheck: chunk.php probe */
 async function probeChunk(){const s=document.getElementById('probeStatus'); s.textContent='prüfe…'; try{const fd=new FormData(); const token=document.getElementById('csrfChunk')?document.getElementById('csrfChunk').value:'<?=h($_SESSION['csrf']??"")?>'; fd.append('stage','init'); fd.append('csrf',token); const target='<?=($me && ($me['scope']??'all')!=='all')?'__myscope__':''?>'; fd.append('target_user', target || '<?=h($users[0]['username']??'') ?>'); fd.append('fileName','probe.txt'); fd.append('fileSize','1'); fd.append('lastModified',Date.now()); const res=await fetch('chunk.php',{method:'POST',body:fd,credentials:'same-origin'}); s.textContent=res.ok?'OK ('+res.status+')':'Fehler ('+res.status+')'; }catch(e){ s.textContent='Fehler'; console.error(e); }}
 
@@ -631,5 +649,6 @@ async function loopChunk(){ const s=document.getElementById('chunkStatus'); whil
 async function resumeChunk(){ if(!ch.fileId)return; const s=document.getElementById('chunkStatus'); try{ const st=await postChunk('status',{fileId:ch.fileId}); if(typeof st.received==='number') ch.offset=st.received; ch.paused=false; ch.abort=false; ch.running=true; setBtns(); setMeta(); await loopChunk(); }catch(e){ s.textContent='Resume fehlgeschlagen: '+e; } }
 function pauseChunk(){ ch.paused=true; setBtns(); setMeta(); }
 function cancelChunk(){ ch.abort=true; ch.paused=false; ch.running=false; setBtns(); setMeta(); }
+<?php endif; ?>
 </script>
 </html>

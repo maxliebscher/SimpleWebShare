@@ -1,2 +1,6 @@
 RewriteEngine Off
 Options -Indexes
+
+<FilesMatch "\.(json|log|part)$">
+    Require all denied
+</FilesMatch>
